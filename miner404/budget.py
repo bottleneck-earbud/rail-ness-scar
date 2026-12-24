@@ -38,7 +38,7 @@ LONG_CONTEXT = PRICING["long_context_above_input_tokens"]
 FULL_LIMIT = 5_000_000
 LOW_BUDGET = CREDIT_LIMIT < FULL_LIMIT
 SAFETY = max(0.03, 90_000 / max(CREDIT_LIMIT, 90_000)) if LOW_BUDGET else 0.06
-HARD_ROOM = SAFETY
+HARD_ROOM = 0.01
 TOKENS_PER_IMAGE = 1500
 CHARS_PER_TOKEN = 3.0
 
@@ -71,12 +71,13 @@ class Budget:
         self.credits = 0.0
         self._reserved_calls = 0
         self._reserved_credits = 0.0
+        self.safety = SAFETY
 
     def allows(self, estimates: list[float], keep_calls: int = 0, keep_credits: float = 0.0) -> bool:
         with self._lock:
             calls = self.calls + self._reserved_calls + len(estimates) + keep_calls
             credits = self.credits + self._reserved_credits + sum(estimates) + keep_credits
-            return calls <= CALL_LIMIT and credits <= CREDIT_LIMIT * (1 - SAFETY)
+            return calls <= CALL_LIMIT and credits <= CREDIT_LIMIT * (1 - self.safety)
 
     def allows_hard(self, estimates: Sequence[float], keep_calls: int = 0) -> bool:
 
@@ -88,27 +89,22 @@ class Budget:
     def reserve(self, estimate: float) -> bool:
         with self._lock:
             if (self.calls + self._reserved_calls + 1 > CALL_LIMIT
-                    or self.credits + self._reserved_credits + estimate > CREDIT_LIMIT * (1 - SAFETY)):
+                    or self.credits + self._reserved_credits + estimate > CREDIT_LIMIT * (1 - self.safety)):
                 return False
             self._reserved_calls += 1
             self._reserved_credits += estimate
             return True
 
-    def reserve_hard(self, estimate: float, keep_calls: int = 0, keep_credits: float = 0) -> bool:
+    def reserve_hard(self, estimate: float) -> bool:
 
 
         with self._lock:
-            if (self.calls + self._reserved_calls + 1 + keep_calls > CALL_LIMIT
-                    or self.credits + self._reserved_credits + estimate + keep_credits > CREDIT_LIMIT * (1 - HARD_ROOM)):
+            if (self.calls + self._reserved_calls + 1 > CALL_LIMIT
+                    or self.credits + self._reserved_credits + estimate > CREDIT_LIMIT * (1 - HARD_ROOM)):
                 return False
             self._reserved_calls += 1
             self._reserved_credits += estimate
             return True
-
-    def release(self, estimate: float) -> None:
-        with self._lock:
-            self._reserved_calls -= 1
-            self._reserved_credits -= estimate
 
     def settle(self, estimate: float, model: str, usage: object | None, unknown: float | None = None) -> None:
 
