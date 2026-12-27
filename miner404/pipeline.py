@@ -121,12 +121,9 @@ ASTRA_STEPS = (6, 4, 1)
 ASTRA62 = "gpt-6.2-astra"
 LATE = "gpt-6.3-astra"
 LATE_FIRST = 5
-FIRST_CAP = 26000  # output cap of a first module by LATE
-HIGH_EDITS = 2  # with a first module by LATE: edits at high effort before the medium ones
 LATE_THINKING = 5500
 LATE_NEED = 11500
 LIGHT_NEED = 4500
-WHOLE_LEAST, WHOLE_MOST = 0.45, 2.2  # an edit by LATE stays while the object covers this many times what it covered
 RESCUE_POINTED = 4
 RESCUE_TRIES = 24
 LATE_ASK = 1024
@@ -534,27 +531,6 @@ FACTORY_LINES = FACTORY_JS.count("\n")
 _LINE_REF = __import__("re").compile(r"\bline (\d+)(?![\d.])|\((\d+)(?=:\d+\))")
 
 
-def object_share(shot: bytes) -> float:
-    """Part of a judge view that the object covers: every pixel that is not the white ground."""
-    with Image.open(io.BytesIO(shot)) as picture:
-        histogram = picture.convert("L").resize((256, 256)).histogram()
-    return sum(histogram[:250]) / 65536
-
-
-def still_whole(before: Sequence[bytes], after: Sequence[bytes]) -> bool:
-    """False when an edited module shows far less or far more than the one before it: a part flew off or fell away."""
-    if len(before) < 2 or len(after) < 2:
-        return False
-    try:
-        for old, new in zip(before, after):
-            one, two = object_share(old), object_share(new)
-            if two < 0.002 or (one >= 0.01 and not WHOLE_LEAST <= two / one <= WHOLE_MOST):
-                return False
-    except (OSError, ValueError):
-        return False
-    return True
-
-
 def with_library(photo: bytes) -> bool:
     """The helper library and its text are left out for 1328 px photos."""
     try:
@@ -926,14 +902,13 @@ class Pipeline:
                 self.slant_routed = True
         except Exception:
             pass
-        self.library = True
+        self.library = with_library(image)
         if self.library:
             self.instructions = self.instructions + prompts.FAC_DOC
         self.astra_cap = ASTRA_MAX_OUTPUT
         self.late_cap = ASTRA_MAX_OUTPUT
         self.heavy = 0
         self.late = False
-        self.late_from = LATE_FIRST
         self.late_seen: tuple[int, int] | None = None
         self.lean_free = False
         self.camera_degrees: int | None = None
@@ -1060,13 +1035,13 @@ class Pipeline:
         return tokens + KNOWN_RATE * max(0, chars - before) + KNOWN_SPARE
 
     def late_room(self, module: Candidate) -> tuple[int, int]:
-        """(output cap the credits still allow for one edit by LATE, output cap such an edit needs)."""
+        """(output cap the credits still allow for one edit by LATE with its two gate asks, output cap such an edit needs)."""
         from .budget import CHARS_PER_TOKEN, TOKENS_PER_IMAGE
         weights = PRICING["models"][LATE]
         text = len(prompts.edit_rules(self.instructions)) + len(module.raw) + len(prompts.REWRITE_PATCH) + 3000
         known = self.late_input(len(module.raw))
         left = (CREDIT_LIMIT * (1 - (LATE_SAFETY if known is None else KNOWN_SAFETY)) - self.end_reserve - self.budget.credits
-                - self.lean_hold()
+                - self.lean_hold() - 2 * worst_case(SOL, 900, 3, LATE_ASK)
                 - (text / CHARS_PER_TOKEN + 8 * TOKENS_PER_IMAGE if known is None else known) * weights["input_credits_per_token"])
         need = min(LATE_NEED, int(len(module.raw) / MODULE_CHARS_PER_TOKEN) + LATE_THINKING)
         return min(ASTRA_MAX_OUTPUT, int(left // weights["output_credits_per_token"])), need
@@ -1074,16 +1049,16 @@ class Pipeline:
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
         """Rounds before LATE_FIRST follow the full schedule. After them come edits by LATE while the credits allow one.
         A photo with no room for a first edit keeps the full schedule to its end."""
-        if self.plan.full or not self.late_from:
-            if index >= self.late_from:
+        if self.plan.full:
+            if index >= LATE_FIRST:
                 again = self.late
                 self.lean_free = again and self.lean_idle(module)
                 cap, need = self.late_room(module)
-                if cap >= need or self.late or not self.late_from:
+                if cap >= need or self.late:
                     self.late, self.late_cap = True, cap
                     self.budget.safety = LATE_SAFETY if self.late_seen is None else KNOWN_SAFETY
                     edit = base[index] if cap >= need else replace(base[index], rewrites=())
-                    if (again if self.late_from else index >= HIGH_EDITS or cap < need) and LIGHT_NEED <= cap and base[index].rewrites and (cap < need or not with_library(self.image)):
+                    if again and LIGHT_NEED <= cap and base[index].rewrites and (cap < need or not with_library(self.image)):
                         edit = replace(base[index], rewrites=((LATE, "medium"),), fallback=None)
                     return [edit, *(replace(step, rewrites=()) for step in base[index + 1:])]
                 self.plan, self.full_used = replace(self.plan, steps=self.plan.full, full=()), True
@@ -1251,16 +1226,11 @@ class Pipeline:
     def gate_reserve(self, views: int = 2) -> tuple[float, ...]:
 
 
-        if self.late:
-            return ()
-        return tuple(self.worst(self.ask_call(0, b"", b"", angle, GATE_LOW_MAX_OUTPUT)) for angle in GATE_ANGLES[:views])
+        return tuple(self.worst(self.ask_call(0, b"", b"", angle, LATE_ASK if self.late else GATE_LOW_MAX_OUTPUT)) for angle in GATE_ANGLES[:views])
 
     def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0,
                    views: int = 2, max_output: int = GATE_MAX_OUTPUT) -> bool:
-        """An edit by LATE stays without a question, unless the object plainly broke. Rounds by SOL are asked about."""
-        if self.late:
-            self.gate_notes = ""
-            return still_whole(parent.shots, child.shots)
+        """The questions about an edit by LATE may use the part of the margin kept for the edit itself, which is over by then."""
         safety = self.budget.safety
         if self.late:
             self.budget.safety = min(safety, LATE_ASK_SAFETY)
@@ -1652,7 +1622,7 @@ class Pipeline:
             rejected = []
         repairs = [
             self.vertex_call(calls[index].request_id + REPAIR_OFFSET, raw, vertex_count(errors)) if vertex_count(errors) else
-            self.module_call(calls[index].request_id + REPAIR_OFFSET, SOL, "high" if calls[index].request_id == DRAFT_ID else calls[index].effort, [
+            self.module_call(calls[index].request_id + REPAIR_OFFSET, SOL, calls[index].effort, [
                 {"type": "input_text", "text": prompts.REPAIR.format(errors=library_lines_removed(errors) if self.library else errors, source=raw)}])
             for index, raw, errors in rejected
         ]
@@ -1795,20 +1765,13 @@ class Pipeline:
                 "written here, letter by letter (keep unusual spellings), in the same place, colour, style and size, and keep all "
                 "of it in every version of the module; never drop text that another version had.\n" + "\n".join(lines))
 
-    def usual_plan(self) -> StagePlan:
-        """The plan with a first module and early rounds by SOL, for a photo whose first module by LATE gave nothing."""
-        from .versions import USUAL_PLAN
-        return self.short_guide(USUAL_PLAN)
-
-    def short_guide(self, plan: StagePlan) -> StagePlan:
-        """The guide for long slanting objects stays in the rounds only when the photo shows one."""
+    def run_stages(self, plan: StagePlan) -> str:
+        if not self.wide_photo():
+            from .versions import LANDMARKS
+            plan = replace(plan, steps=(replace(plan.steps[0], nudge=plan.steps[0].nudge.replace(LANDMARKS, "")), *plan.steps[1:]))
         if not self.slant_routed:
             plan = replace(plan, steps=tuple(replace(step, nudge=step.nudge.replace(prompts.PLAYBOOK, "")) for step in plan.steps),
                            full=tuple(replace(step, nudge=step.nudge.replace(prompts.PLAYBOOK, "")) for step in plan.full))
-        return plan
-
-    def run_stages(self, plan: StagePlan) -> str:
-        plan = self.short_guide(plan)
         self.plan = plan
         self.renderer.cap = plan.render_cap
         self.renderer.probe = fallback_module(self.image)
@@ -1827,17 +1790,7 @@ class Pipeline:
             calls = [self.module_call(DRAFT_ID + i, draft.model, draft.effort, [], draft.start)
                      for i, draft in enumerate(plan.drafts)]
             names = [f"d{i}" for i in range(len(calls))]
-            if calls[0].model == LATE:
-                self.late_from = 0
-                for call in calls:
-                    call.max_output_tokens = FIRST_CAP
             survivors = [c for c in self.modules(pool, calls, names) if c is not None]
-            if not survivors and not self.late_from:
-                plan, self.late_from = self.usual_plan(), LATE_FIRST
-                self.plan, routed = plan, list(plan.steps)
-                calls = [self.module_call(DRAFT_ID + 1 + i, draft.model, draft.effort, [], draft.start)
-                         for i, draft in enumerate(plan.drafts)]
-                survivors = [c for c in self.modules(pool, calls, names) if c is not None]
             if not survivors:
                 guard = [{"type": "input_text", "text": prompts.DRAFT_GUARD}]
                 calls = [self.module_call(REDRAFT_ID + i, SOL, "high", guard, draft.start)
@@ -1885,7 +1838,7 @@ class Pipeline:
         for index in range(start, stop):
             if self.renderer.over(CHAIN_ROOM) or self.renderer.tired:
                 break
-            if index or not self.late_from:
+            if index:
                 steps[index:] = self.fit_rest(list(routed), index, survivors[0])
             step = steps[index]
             first_notes = self.gate_notes if index == 0 and plan.draft_review else None

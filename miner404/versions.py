@@ -101,7 +101,7 @@ ACTIVE_PLAN = _replace(ACTIVE_PLAN, full=tuple(_LE), steps=tuple(_LE[:5]) + (
     _replace(_LE[9], rewrites=(("gpt-6.3-astra", "high"),), fallback=None, patch=True, nudge=_PARTS),) * 9)
 
 
-_LANDMARKS = (
+LANDMARKS = (
     " Before writing code, name the three to five largest visible parts in the photo and in the current front views."
     " For each, compare its width and height relative to the whole object, its center relative to adjacent parts,"
     " its tilt, and which part overlaps which. Identify the single largest mismatch in those relationships and fix"
@@ -111,27 +111,5 @@ _LANDMARKS = (
 )
 _LS = list(ACTIVE_PLAN.steps)
 assert _LS[0].focus == ('shapekc',)
-_LS[0] = _replace(_LS[0], nudge=_LS[0].nudge + _LANDMARKS)
+_LS[0] = _replace(_LS[0], nudge=_LS[0].nudge + LANDMARKS)
 ACTIVE_PLAN = _replace(ACTIVE_PLAN, steps=tuple(_LS))
-
-
-# The first module and every round are written by the late edit model. A photo whose first module fails goes back to USUAL_PLAN.
-USUAL_PLAN = ACTIVE_PLAN
-_KEPT = "Keep the pose, the overall proportions and every part that already matches as they are."
-assert _PARTS.endswith(_KEPT)
-_LARGE = " Start with the largest surfaces: what covers most of the picture and differs from the photo comes before any detail."
-_OPENING = (" Keep every part that already matches. The current module is a first version that nobody has checked yet: set the outline,"
-            " the pose and the proportions of the whole object right before anything else, and where a part is wrong as a whole,"
-            " write its lines anew instead of adjusting its numbers.")
-_SECOND = (" Before anything else, go through the object part by part, compare the reference photo with the current model, and list for"
-           " yourself the six to ten differences a careful viewer would find: a part that is missing or not in the photo, a wrong count,"
-           " shape, size or place, a colour or material that is off, a missing print, pattern, seam or edge. Correct them one after the"
-           " other, the ones that are easiest to see first, and finish each before the next. Then add the small things the photo shows"
-           " and the model lacks. Do not add a part the photo does not show. Keep the pose, the overall proportions and every part that"
-           " already matches as they are.")
-_EDIT = _LE[9]
-ACTIVE_PLAN = _replace(
-    ACTIVE_PLAN, full=(), drafts=tuple(_replace(draft, model="gpt-6.3-astra", effort="medium") for draft in ACTIVE_PLAN.drafts),
-    steps=tuple(_replace(_EDIT, rewrites=(("gpt-6.3-astra", "high"),), fallback=None, patch=True, info=(),
-                         nudge=(_SECOND + _LARGE if k else _PARTS.removesuffix(" " + _KEPT) + _OPENING + _LARGE + _PLAYBOOK))
-                for k in range(14)))
